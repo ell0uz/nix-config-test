@@ -31,7 +31,7 @@
 
     hasImpermanence = lib.mkOption {
       type = lib.types.bool;
-      description = "Whether this machine uses Btrfs impermanence root rollback";
+      description = "Whether this machine has impermanence";
       default = false;
     };
 

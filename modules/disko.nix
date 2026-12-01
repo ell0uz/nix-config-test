@@ -4,20 +4,24 @@
     inputs.disko.flakeModules.default
   ];
 
-  # Declarative GPT + LUKS2 + Btrfs reference layout for umbreon.
-  # Can be applied directly with `nix run github:nix-community/disko -- --mode disko`
-  # or mirrored manually with cfdisk + cryptsetup + mkfs.btrfs + btrfs subvolume.
+  # Declarative GPT + LUKS2 + Btrfs layout for umbreon.
+  # Apply from the Live ISO inside your cloned flake:
+  #   sudo nix --experimental-features "nix-command flakes" run github:nix-community/disko/latest -- --mode destroy,format,mount --flake .#umbreon
   flake.diskoConfigurations.umbreon = {
     disko.devices = {
       disk = {
         main = {
           type = "disk";
-          # Replace with your actual NVMe device before running disko (check `lsblk`)
-          device = "/dev/nvme0n1";
+          # IMPORTANT: On dual-NVMe laptops, /dev/nvme0n1 vs /dev/nvme1n1 can swap across boots.
+          # Inspect `ls -l /dev/disk/by-id/nvme-*` in the Live ISO and replace with Disk 0's exact
+          # non-partition ID (NOT Windows Disk 1!) before running disko.
+          device = "/dev/disk/by-id/REPLACE-WITH-DISK0-NVME-ID";
           content = {
             type = "gpt";
             partitions = {
               ESP = {
+                priority = 1;
+                name = "ESP";
                 size = "1G";
                 type = "EF00";
                 content = {
@@ -31,12 +35,15 @@
                 };
               };
               luks = {
+                name = "luks";
                 size = "100%";
                 content = {
                   type = "luks";
                   name = "cryptroot";
+                  extraFormatArgs = [ "--type" "luks2" ];
                   settings = {
                     allowDiscards = true;
+                    bypassWorkqueues = true;
                   };
                   content = {
                     type = "btrfs";
@@ -44,8 +51,10 @@
                     postCreateHook = ''
                       MNTPOINT=$(mktemp -d)
                       mount -t btrfs -o subvolid=5 /dev/mapper/cryptroot "$MNTPOINT"
-                      trap 'umount "$MNTPOINT"; rmdir "$MNTPOINT"' EXIT
-                      btrfs subvolume snapshot -r "$MNTPOINT/@root" "$MNTPOINT/@root-blank"
+                      trap 'umount "$MNTPOINT" || true; rmdir "$MNTPOINT" || true' EXIT
+                      if [[ ! -e "$MNTPOINT/@root-blank" ]]; then
+                        btrfs subvolume snapshot -r "$MNTPOINT/@root" "$MNTPOINT/@root-blank"
+                      fi
                     '';
                     subvolumes = {
                       "/@root" = {

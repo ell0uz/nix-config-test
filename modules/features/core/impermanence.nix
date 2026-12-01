@@ -5,6 +5,7 @@
       config,
       lib,
       pkgs,
+      utils,
       ...
     }:
     {
@@ -12,25 +13,25 @@
       imports = [ inputs.impermanence.nixosModules.impermanence ];
 
       config = lib.mkIf (config.dendrix.hasImpermanence && !config.dendrix.isWSL) {
-        # Required by home.persistence when hiding mounts for non-root users
-        programs.fuse.userAllowOther = true;
-
         # Ensure /persist and /var/log are mounted in Stage 1 before activation
         fileSystems."/persist".neededForBoot = true;
         fileSystems."/var/log".neededForBoot = true;
 
-        # Use systemd in initrd for deterministic LUKS unlock -> rollback ordering
+        # Use systemd in initrd for deterministic LUKS unlock -> hibernate check -> rollback ordering
         boot.initrd.systemd = {
           enable = true;
           services.rollback = {
             description = "Rollback Btrfs @root subvolume to pristine @root-blank";
             wantedBy = [ "initrd.target" ];
+            requires = [ "${utils.escapeSystemdPath "/dev/mapper/cryptroot"}.device" ];
             after = [
-              "initrd-parse-etc.service"
+              "${utils.escapeSystemdPath "/dev/mapper/cryptroot"}.device"
               "systemd-cryptsetup@cryptroot.service"
+              # Allow hibernation to resume before trying to alter any data
+              "local-fs-pre.target"
             ];
             before = [ "sysroot.mount" ];
-            unitConfig.DefaultDependencies = "no";
+            unitConfig.DefaultDependencies = false;
             serviceConfig.Type = "oneshot";
             path = with pkgs; [
               btrfs-progs
@@ -41,41 +42,40 @@
             script = ''
               mkdir -p /btrfs_tmp
               mount -t btrfs -o subvolid=5 /dev/mapper/cryptroot /btrfs_tmp
+              trap 'umount /btrfs_tmp || true' EXIT
 
-              if [[ -e /btrfs_tmp/@root ]]; then
+              if [[ -e /btrfs_tmp/@root && -e /btrfs_tmp/@root-blank ]]; then
                 mkdir -p /btrfs_tmp/@old_roots
                 timestamp=$(date --date="@$(stat -c %Y /btrfs_tmp/@root)" "+%Y-%m-%d_%H:%M:%S")
-                mv /btrfs_tmp/@root "/btrfs_tmp/@old_roots/$timestamp"
+                archive="/btrfs_tmp/@old_roots/$timestamp"
+                suffix=1
+                while [[ -e "$archive" ]]; do
+                  archive="/btrfs_tmp/@old_roots/$timestamp-$suffix"
+                  suffix=$((suffix + 1))
+                done
+                mv /btrfs_tmp/@root "$archive"
               fi
 
-              delete_subvolume_recursively() {
-                IFS=$'\n'
-                for i in $(btrfs subvolume list -o "$1" | cut -f 9- -d ' '); do
-                  delete_subvolume_recursively "/btrfs_tmp/$i"
-                done
-                btrfs subvolume delete "$1"
-              }
+              if [[ -d /btrfs_tmp/@old_roots ]]; then
+                while IFS= read -r -d "" old_root; do
+                  btrfs subvolume delete --recursive "$old_root"
+                done < <(find /btrfs_tmp/@old_roots -mindepth 1 -maxdepth 1 -mtime +30 -print0)
+              fi
 
-              for i in $(find /btrfs_tmp/@old_roots/ -maxdepth 1 -mtime +30); do
-                delete_subvolume_recursively "$i"
-              done
-
-              btrfs subvolume snapshot /btrfs_tmp/@root-blank /btrfs_tmp/@root
-              umount /btrfs_tmp
+              if [[ ! -e /btrfs_tmp/@root ]]; then
+                btrfs subvolume snapshot /btrfs_tmp/@root-blank /btrfs_tmp/@root
+              fi
             '';
           };
         };
 
-        environment.persistence."/persist/system" = {
-          enable = true;
+        # Core OS system paths (feature-specific paths live inside their feature modules)
+        environment.persistence."/persist" = {
           hideMounts = true;
           directories = [
-            "/var/log"
-            "/var/lib/bluetooth"
             "/var/lib/nixos"
             "/var/lib/systemd/coredump"
             "/var/lib/systemd/timers"
-            "/etc/NetworkManager/system-connections"
           ];
           files = [
             "/etc/machine-id"
@@ -87,24 +87,27 @@
   flake.modules.homeManager.impermanence =
     { osConfig, lib, ... }:
     lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
-      home.persistence."/persist/home/${osConfig.dendrix.userName}" = {
-        allowOther = true;
+      # Core user baseline paths (maps into /persist/home/<user>/)
+      home.persistence."/persist" = {
         directories = [
-          "nix-config"
           "Documents"
           "Downloads"
           "Pictures"
-          ".ssh"
-          ".gnupg"
-          ".local/share/direnv"
-          ".local/share/keyrings"
+          {
+            directory = ".ssh";
+            mode = "0700";
+          }
+          {
+            directory = ".gnupg";
+            mode = "0700";
+          }
+          {
+            directory = ".local/share/keyrings";
+            mode = "0700";
+          }
           ".local/share/zoxide"
           ".local/state/nix"
-          ".config/BraveSoftware"
           ".cache/nix"
-        ];
-        files = [
-          ".local/share/fish/fish_history"
         ];
       };
     };

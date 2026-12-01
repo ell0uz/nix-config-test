@@ -18,7 +18,7 @@ type SetupMode = 'manual' | 'disko';
 type PersistTab = 'system' | 'home';
 
 export function StorageGuideView({ activeConfig }: StorageGuideViewProps) {
-  const [setupMode, setSetupMode] = useState<SetupMode>('manual');
+  const [setupMode, setSetupMode] = useState<SetupMode>('disko');
   const [device, setDevice] = useState('/dev/nvme0n1');
   const [swapSize, setSwapSize] = useState('32G');
   const [mapperName, setMapperName] = useState('cryptroot');
@@ -397,7 +397,7 @@ sudo chown -R 1000:100 /mnt/persist/home/${userName}`;
                 Persisted Directories &amp; Files
               </h2>
               <p className="text-xs text-[#5c5f77] dark:text-[#939ab7] mt-0.5">
-                Configured in modules/features/core/impermanence.nix
+                Declared modularly across core, hardware, desktop, apps, and dev aspects
               </p>
             </div>
 
@@ -411,7 +411,7 @@ sudo chown -R 1000:100 /mnt/persist/home/${userName}`;
                     : 'text-[#5c5f77] dark:text-[#939ab7] hover:text-[#2c2e3e] dark:hover:text-[#cad3f5]'
                 }`}
               >
-                System (/persist/system)
+                System (/persist)
               </button>
               <button
                 type="button"

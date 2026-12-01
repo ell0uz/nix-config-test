@@ -150,6 +150,7 @@ export const HOST_PRESETS: HostPreset[] = [
   boot.initrd.luks.devices."cryptroot" = {
     device = "/dev/disk/by-uuid/REPLACE-WITH-LUKS-PARTITION-UUID";
     allowDiscards = true;
+    bypassWorkqueues = true;
   };
 
   fileSystems."/boot" = {
@@ -436,16 +437,29 @@ export const NIX_MODULES: NixModuleEntry[] = [
     filePath: 'modules/features/core/command-not-found.nix',
     category: 'core',
     classes: ['homeManager'],
-    summary: 'Enables nix-index and prebuilt nix-index-database for comma/command-not-found.',
-    conditionLabel: 'Always enabled',
+    summary: 'Enables nix-index + nix-index-database and persists .cache/nix-index when impermanent.',
+    conditionLabel: 'Always enabled (persists .cache/nix-index when impermanent)',
     packages: ['nix-index'],
     inputsUsed: ['nix-index-database'],
-    evaluate: () => ({ active: true, reason: 'Unconditional Home Manager aspect' }),
-    source: `{ inputs, ... }: {
-  flake.modules.homeManager.command-not-found = {
-    imports = [ inputs.nix-index-database.homeModules.default ];
-    programs.nix-index.enable = true;
-  };
+    evaluate: (cfg) => ({
+      active: true,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? 'Active; persists ~/.cache/nix-index'
+        : 'Unconditional Home Manager aspect',
+    }),
+    source: `{ inputs, ... }:
+{
+  flake.modules.homeManager.command-not-found =
+    { osConfig, lib, ... }:
+    {
+      imports = [ inputs.nix-index-database.homeModules.default ];
+      programs.nix-index.enable = true;
+
+      home.persistence."/persist" =
+        lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+          directories = [ ".cache/nix-index" ];
+        };
+    };
 }`,
   },
   {
@@ -497,13 +511,18 @@ export const NIX_MODULES: NixModuleEntry[] = [
     filePath: 'modules/features/core/networking.nix',
     category: 'core',
     classes: ['nixos'],
-    summary: 'Enables NetworkManager and grants networkmanager group to primary user.',
+    summary: 'Enables NetworkManager, grants networkmanager group, and persists Wi-Fi/VPN profiles.',
     conditionLabel: '!config.dendrix.isWSL',
     packages: ['networkmanager'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: `Enables NetworkManager for ${cfg.userName}` }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? `Enables NetworkManager for ${cfg.userName} & persists /etc/NetworkManager/system-connections`
+              : `Enables NetworkManager for ${cfg.userName}`,
+          }
         : { active: false, reason: 'Skipped when isWSL = true (Windows manages networking)' },
     source: `{
   flake.modules.nixos.networking =
@@ -511,6 +530,13 @@ export const NIX_MODULES: NixModuleEntry[] = [
     lib.mkIf (!config.dendrix.isWSL) {
       networking.networkmanager.enable = true;
       users.users.\${config.dendrix.userName}.extraGroups = [ "networkmanager" ];
+
+      environment.persistence."/persist" = lib.mkIf config.dendrix.hasImpermanence {
+        directories = [
+          "/etc/NetworkManager/system-connections"
+          "/var/lib/NetworkManager"
+        ];
+      };
     };
 }`,
   },
@@ -590,7 +616,7 @@ export const NIX_MODULES: NixModuleEntry[] = [
     filePath: 'modules/features/core/impermanence.nix',
     category: 'core',
     classes: ['nixos', 'homeManager'],
-    summary: 'Rolls back Btrfs @root to @root-blank in systemd-initrd and bind-mounts /persist/system + /persist/home.',
+    summary: 'Rolls back Btrfs @root to @root-blank after local-fs-pre.target in systemd-initrd and persists /persist baselines.',
     conditionLabel: 'config.dendrix.hasImpermanence && !config.dendrix.isWSL',
     packages: ['btrfs-progs', 'impermanence'],
     inputsUsed: ['impermanence'],
@@ -598,7 +624,7 @@ export const NIX_MODULES: NixModuleEntry[] = [
       cfg.hasImpermanence && !cfg.isWSL
         ? {
             active: true,
-            reason: `Rolls back @root on boot; persists /persist/system & /persist/home/${cfg.userName}`,
+            reason: `Rolls back @root on boot; binds /persist OS state & /persist/home/${cfg.userName} baselines`,
           }
         : {
             active: false,
@@ -607,10 +633,9 @@ export const NIX_MODULES: NixModuleEntry[] = [
               : 'Skipped because hasImpermanence = false',
           },
     source: `{ inputs, ... }: {
-  flake.modules.nixos.impermanence = { config, lib, pkgs, ... }: {
+  flake.modules.nixos.impermanence = { config, lib, pkgs, utils, ... }: {
     imports = [ inputs.impermanence.nixosModules.impermanence ];
     config = lib.mkIf (config.dendrix.hasImpermanence && !config.dendrix.isWSL) {
-      programs.fuse.userAllowOther = true;
       fileSystems."/persist".neededForBoot = true;
       fileSystems."/var/log".neededForBoot = true;
       boot.initrd.systemd = {
@@ -618,32 +643,37 @@ export const NIX_MODULES: NixModuleEntry[] = [
         services.rollback = {
           description = "Rollback Btrfs @root subvolume to pristine @root-blank";
           wantedBy = [ "initrd.target" ];
-          after = [ "initrd-parse-etc.service" "systemd-cryptsetup@cryptroot.service" ];
+          requires = [ "\${utils.escapeSystemdPath "/dev/mapper/cryptroot"}.device" ];
+          after = [ "\${utils.escapeSystemdPath "/dev/mapper/cryptroot"}.device" "systemd-cryptsetup@cryptroot.service" "local-fs-pre.target" ];
           before = [ "sysroot.mount" ];
-          unitConfig.DefaultDependencies = "no";
+          unitConfig.DefaultDependencies = false;
           serviceConfig.Type = "oneshot";
           path = with pkgs; [ btrfs-progs coreutils findutils util-linux ];
           script = ''
             mkdir -p /btrfs_tmp
             mount -t btrfs -o subvolid=5 /dev/mapper/cryptroot /btrfs_tmp
-            # Archives @root into @old_roots/<timestamp>, prunes >30d, snapshots @root-blank -> @root
+            trap 'umount /btrfs_tmp || true' EXIT
+            # Archives @root into @old_roots/<timestamp>, prunes >30d (--recursive), snapshots @root-blank -> @root
           '';
         };
       };
-      environment.persistence."/persist/system" = {
-        enable = true;
+      environment.persistence."/persist" = {
         hideMounts = true;
-        directories = [ "/var/log" "/var/lib/bluetooth" "/var/lib/nixos" "/var/lib/systemd/coredump" "/var/lib/systemd/timers" "/etc/NetworkManager/system-connections" ];
+        directories = [ "/var/lib/nixos" "/var/lib/systemd/coredump" "/var/lib/systemd/timers" ];
         files = [ "/etc/machine-id" ];
       };
     };
   };
   flake.modules.homeManager.impermanence = { osConfig, lib, ... }:
     lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
-      home.persistence."/persist/home/\${osConfig.dendrix.userName}" = {
-        allowOther = true;
-        directories = [ "nix-config" "Documents" "Downloads" "Pictures" ".ssh" ".gnupg" ".local/share/direnv" ".local/share/keyrings" ".local/share/zoxide" ".local/state/nix" ".config/BraveSoftware" ".cache/nix" ];
-        files = [ ".local/share/fish/fish_history" ];
+      home.persistence."/persist" = {
+        directories = [
+          "Documents" "Downloads" "Pictures"
+          { directory = ".ssh"; mode = "0700"; }
+          { directory = ".gnupg"; mode = "0700"; }
+          { directory = ".local/share/keyrings"; mode = "0700"; }
+          ".local/share/zoxide" ".local/state/nix" ".cache/nix"
+        ];
       };
     };
 }`,
@@ -689,11 +719,16 @@ export const NIX_MODULES: NixModuleEntry[] = [
     filePath: 'modules/features/core/shell.nix',
     category: 'core',
     classes: ['nixos', 'homeManager'],
-    summary: 'Configures Fish shell and Starship prompt with the catppuccin-powerline preset.',
+    summary: 'Configures Fish shell + Starship catppuccin-powerline prompt and persists ~/.local/share/fish.',
     conditionLabel: 'Always enabled',
     packages: ['fish', 'starship'],
     inputsUsed: [],
-    evaluate: () => ({ active: true, reason: 'Active across both NixOS and Home Manager' }),
+    evaluate: (cfg) => ({
+      active: true,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? 'Active across NixOS & HM; persists ~/.local/share/fish'
+        : 'Active across both NixOS and Home Manager',
+    }),
     source: `let
   presets = [ "catppuccin-powerline" ];
 in
@@ -708,7 +743,7 @@ in
       };
     };
   };
-  flake.modules.homeManager.shell = {
+  flake.modules.homeManager.shell = { osConfig, lib, ... }: {
     programs = {
       fish.enable = true;
       starship = {
@@ -717,6 +752,10 @@ in
         inherit presets;
       };
     };
+    home.persistence."/persist" =
+      lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+        directories = [ ".local/share/fish" ];
+      };
   };
 }`,
   },
@@ -880,14 +919,19 @@ in
     name: 'plasma6',
     filePath: 'modules/features/desktop/plasma6.nix',
     category: 'desktop',
-    classes: ['nixos'],
-    summary: 'Enables KDE Plasma 6 desktop environment with Ly kept as login manager.',
+    classes: ['nixos', 'homeManager'],
+    summary: 'Enables KDE Plasma 6 desktop environment and persists AccountsService, KDE configs, kwalletd, and kscreen.',
     conditionLabel: '!config.dendrix.isWSL',
     packages: ['plasma6'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: 'Enables KDE Plasma 6 desktop session' }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? 'Enables KDE Plasma 6 & persists KDE/KWin/kwalletd state'
+              : 'Enables KDE Plasma 6 desktop session',
+          }
         : { active: false, reason: 'Skipped when isWSL = true' },
     source: `{
   flake.modules.nixos.plasma6 =
@@ -896,6 +940,17 @@ in
       services = {
         desktopManager.plasma6.enable = true;
         displayManager.plasma-login-manager.enable = lib.mkDefault false;
+      };
+      environment.persistence."/persist" = lib.mkIf config.dendrix.hasImpermanence {
+        directories = [ "/var/lib/AccountsService" ];
+      };
+    };
+  flake.modules.homeManager.plasma6 =
+    { osConfig, lib, ... }:
+    lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+      home.persistence."/persist" = {
+        directories = [ ".config/KDE" ".config/kde.org" ".config/plasma-workspace" ".local/share/kwalletd" ".local/share/kscreen" ".local/share/konsole" ".local/share/dolphin" ];
+        files = [ ".config/kdeglobals" ".config/kcmfonts" ".config/kcminputrc" ".config/kwinrc" ".config/kwinrulesrc" ".config/kglobalshortcutsrc" ".config/plasmashellrc" ".config/plasma-localerc" ".config/dolphinrc" ".config/konsolerc" ".config/kscreenlockerrc" ".config/ksmserverrc" ".config/mimeapps.list" ];
       };
     };
 }`,
@@ -907,14 +962,19 @@ in
     name: 'audio',
     filePath: 'modules/features/hardware/audio.nix',
     category: 'hardware',
-    classes: ['nixos'],
-    summary: 'PipeWire with ALSA 32-bit, PulseAudio, JACK, WirePlumber, and rtkit.',
+    classes: ['nixos', 'homeManager'],
+    summary: 'PipeWire + ALSA + JACK + WirePlumber + rtkit; persists /var/lib/alsa and WirePlumber user routing.',
     conditionLabel: '!config.dendrix.isWSL',
     packages: ['pipewire', 'pipewire.jack', 'wireplumber', 'rtkit'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: 'Enables PipeWire + rtkit audio stack' }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? 'Enables PipeWire + persists /var/lib/alsa & wireplumber'
+              : 'Enables PipeWire + rtkit audio stack',
+          }
         : { active: false, reason: 'Skipped when isWSL = true' },
     source: `{
   flake.modules.nixos.audio =
@@ -930,6 +990,14 @@ in
         wireplumber.enable = true;
       };
       environment.systemPackages = with pkgs; [ pipewire.jack ];
+      environment.persistence."/persist" = lib.mkIf config.dendrix.hasImpermanence {
+        directories = [ "/var/lib/alsa" ];
+      };
+    };
+  flake.modules.homeManager.audio =
+    { osConfig, lib, ... }:
+    lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+      home.persistence."/persist".directories = [ ".local/state/wireplumber" ];
     };
 }`,
   },
@@ -939,13 +1007,18 @@ in
     filePath: 'modules/features/hardware/bluetooth.nix',
     category: 'hardware',
     classes: ['nixos', 'homeManager'],
-    summary: 'Enables Bluetooth controller (off at boot) and Bluetuith TUI in Home Manager.',
+    summary: 'Enables Bluetooth controller, Bluetuith TUI, and persists /var/lib/bluetooth pairing keys.',
     conditionLabel: '!config.dendrix.isWSL',
     packages: ['bluetuith'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: 'Enables Bluetooth stack + Bluetuith TUI' }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? 'Enables Bluetooth + Bluetuith TUI & persists /var/lib/bluetooth'
+              : 'Enables Bluetooth stack + Bluetuith TUI',
+          }
         : { active: false, reason: 'Skipped when isWSL = true' },
     source: `{
   flake.modules.nixos.bluetooth =
@@ -954,6 +1027,9 @@ in
       hardware.bluetooth = {
         enable = true;
         powerOnBoot = false;
+      };
+      environment.persistence."/persist" = lib.mkIf config.dendrix.hasImpermanence {
+        directories = [ "/var/lib/bluetooth" ];
       };
     };
   flake.modules.homeManager.bluetuith =
@@ -969,14 +1045,23 @@ in
     filePath: 'modules/features/hardware/firmware.nix',
     category: 'hardware',
     classes: ['nixos'],
-    summary: 'Enables fwupd daemon for Linux LVFS firmware updates.',
-    conditionLabel: 'Always enabled',
+    summary: 'Enables fwupd daemon for Linux LVFS firmware updates and persists /var/lib/fwupd.',
+    conditionLabel: 'Always enabled (persists /var/lib/fwupd when impermanent)',
     packages: ['fwupd'],
     inputsUsed: [],
-    evaluate: () => ({ active: true, reason: 'Unconditional NixOS aspect' }),
+    evaluate: (cfg) => ({
+      active: true,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? 'Active; persists /var/lib/fwupd'
+        : 'Unconditional NixOS aspect',
+    }),
     source: `{
-  flake.modules.nixos.firmware = {
+  flake.modules.nixos.firmware = { config, lib, ... }: {
     services.fwupd.enable = true;
+    environment.persistence."/persist" =
+      lib.mkIf (config.dendrix.hasImpermanence && !config.dendrix.isWSL) {
+        directories = [ "/var/lib/fwupd" ];
+      };
   };
 }`,
   },
@@ -1084,13 +1169,18 @@ in
     filePath: 'modules/features/hardware/power.nix',
     category: 'hardware',
     classes: ['nixos'],
-    summary: 'thermald, upower, and logind suspend-then-hibernate after 1 hour lid close.',
+    summary: 'thermald, upower (persisted /var/lib/upower), and logind suspend-then-hibernate after 1h.',
     conditionLabel: '!config.dendrix.isWSL',
     packages: ['thermald', 'upower'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: 'Enables thermald, upower, and suspend-then-hibernate' }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? 'Enables thermald, upower, hibernate & persists /var/lib/upower'
+              : 'Enables thermald, upower, and suspend-then-hibernate',
+          }
         : { active: false, reason: 'Skipped when isWSL = true' },
     source: `{
   flake.modules.nixos.power =
@@ -1106,6 +1196,9 @@ in
         upower.enable = true;
       };
       systemd.sleep.settings.Sleep.HibernateDelaySec = "1h";
+      environment.persistence."/persist" = lib.mkIf config.dendrix.hasImpermanence {
+        directories = [ "/var/lib/upower" ];
+      };
     };
 }`,
   },
@@ -1165,14 +1258,23 @@ in
     filePath: 'modules/features/dev/devenv.nix',
     category: 'dev',
     classes: ['homeManager'],
-    summary: 'Installs devenv.sh in Home Manager for direnv-driven project environments.',
-    conditionLabel: 'Always enabled',
+    summary: 'Installs devenv.sh in Home Manager and persists .local/share/direnv + devenv state.',
+    conditionLabel: 'Always enabled (persists direnv/devenv when impermanent)',
     packages: ['devenv'],
     inputsUsed: [],
-    evaluate: () => ({ active: true, reason: 'Unconditional Home Manager aspect' }),
+    evaluate: (cfg) => ({
+      active: true,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? 'Active; persists .local/share/direnv & devenv'
+        : 'Unconditional Home Manager aspect',
+    }),
     source: `{
-  flake.modules.homeManager.devenv = {
+  flake.modules.homeManager.devenv = { osConfig, lib, ... }: {
     programs.devenv.enable = true;
+    home.persistence."/persist" =
+      lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+        directories = [ ".local/share/direnv" ".local/share/devenv" ];
+      };
   };
 }`,
   },
@@ -1182,14 +1284,23 @@ in
     filePath: 'modules/features/dev/gh.nix',
     category: 'dev',
     classes: ['homeManager'],
-    summary: 'Enables GitHub CLI (gh) in Home Manager.',
-    conditionLabel: 'Always enabled',
+    summary: 'Enables GitHub CLI (gh) and persists ~/.config/gh auth credentials.',
+    conditionLabel: 'Always enabled (persists .config/gh when impermanent)',
     packages: ['gh'],
     inputsUsed: [],
-    evaluate: () => ({ active: true, reason: 'Unconditional Home Manager aspect' }),
+    evaluate: (cfg) => ({
+      active: true,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? 'Active; persists ~/.config/gh credentials'
+        : 'Unconditional Home Manager aspect',
+    }),
     source: `{
-  flake.modules.homeManager.gh = {
+  flake.modules.homeManager.gh = { osConfig, lib, ... }: {
     programs.gh.enable = true;
+    home.persistence."/persist" =
+      lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+        directories = [ ".config/gh" ];
+      };
   };
 }`,
   },
@@ -1252,13 +1363,18 @@ in
     filePath: 'modules/features/apps/brave-origin.nix',
     category: 'apps',
     classes: ['homeManager'],
-    summary: 'Enables Brave Origin browser with en_US Hunspell dictionary on desktop hosts.',
+    summary: 'Enables Brave Origin browser with en_US dictionary and persists .config/BraveSoftware.',
     conditionLabel: '!osConfig.dendrix.isWSL',
     packages: ['brave-origin', 'hunspellDictsChromium.en_US'],
     inputsUsed: [],
     evaluate: (cfg) =>
       !cfg.isWSL
-        ? { active: true, reason: 'Installs brave-origin browser' }
+        ? {
+            active: true,
+            reason: cfg.hasImpermanence
+              ? 'Installs brave-origin & persists ~/.config/BraveSoftware'
+              : 'Installs brave-origin browser',
+          }
         : { active: false, reason: 'Skipped when isWSL = true' },
     source: `{
   flake.modules.homeManager.brave-origin =
@@ -1268,6 +1384,10 @@ in
         enable = true;
         dictionaries = [ pkgs.hunspellDictsChromium.en_US ];
       };
+      home.persistence."/persist" =
+        lib.mkIf osConfig.dendrix.hasImpermanence {
+          directories = [ ".config/BraveSoftware" ];
+        };
     };
 }`,
   },
@@ -1297,20 +1417,26 @@ in
     filePath: 'modules/features/apps/nh.nix',
     category: 'apps',
     classes: ['homeManager'],
-    summary: 'Enables nh (Yet Another Nix Helper) pointed at ~/nix-config.',
-    conditionLabel: 'Always enabled',
+    summary: 'Enables nh (Yet Another Nix Helper) pointed at ~/nix-config and persists nix-config.',
+    conditionLabel: 'Always enabled (persists ~/nix-config when impermanent)',
     packages: ['nh'],
     inputsUsed: [],
     evaluate: (cfg) => ({
       active: true,
-      reason: `Flake path set to /home/${cfg.userName}/nix-config`,
+      reason: cfg.hasImpermanence && !cfg.isWSL
+        ? `Flake path /home/${cfg.userName}/nix-config (persisted)`
+        : `Flake path set to /home/${cfg.userName}/nix-config`,
     }),
     source: `{
-  flake.modules.homeManager.nh = { osConfig, ... }: {
+  flake.modules.homeManager.nh = { osConfig, lib, ... }: {
     programs.nh = {
       enable = true;
       flake = "/home/\${osConfig.dendrix.userName}/nix-config";
     };
+    home.persistence."/persist" =
+      lib.mkIf (osConfig.dendrix.hasImpermanence && !osConfig.dendrix.isWSL) {
+        directories = [ "nix-config" ];
+      };
   };
 }`,
   },
@@ -1462,30 +1588,46 @@ in
     filePath: 'modules/disko.nix',
     category: 'flake',
     classes: ['flake'],
-    summary: 'Defines flake.diskoConfigurations.umbreon with GPT, 1G ESP, LUKS2 cryptroot, Btrfs subvolumes, and 32G swapfile.',
+    summary: 'Defines flake.diskoConfigurations.umbreon with /dev/disk/by-id guard, 1G ESP, LUKS2 cryptroot, Btrfs subvolumes, @root-blank hook, and 32G swapfile.',
     conditionLabel: 'flake.diskoConfigurations.umbreon',
     packages: ['disko'],
     inputsUsed: ['disko'],
-    evaluate: () => ({ active: true, reason: 'Provides declarative LUKS2 + Btrfs reference for umbreon' }),
+    evaluate: () => ({ active: true, reason: 'Provides declarative LUKS2 + Btrfs layout for umbreon' }),
     source: `{ inputs, ... }: {
   imports = [ inputs.disko.flakeModules.default ];
   flake.diskoConfigurations.umbreon = {
     disko.devices.disk.main = {
       type = "disk";
-      device = "/dev/nvme0n1";
+      device = "/dev/disk/by-id/REPLACE-WITH-DISK0-NVME-ID";
       content = {
         type = "gpt";
         partitions = {
-          ESP = { size = "1G"; type = "EF00"; content = { type = "filesystem"; format = "vfat"; mountpoint = "/boot"; }; };
+          ESP = {
+            priority = 1;
+            name = "ESP";
+            size = "1G";
+            type = "EF00";
+            content = { type = "filesystem"; format = "vfat"; mountpoint = "/boot"; mountOptions = [ "fmask=0077" "dmask=0077" ]; };
+          };
           luks = {
+            name = "luks";
             size = "100%";
             content = {
               type = "luks";
               name = "cryptroot";
-              settings.allowDiscards = true;
+              extraFormatArgs = [ "--type" "luks2" ];
+              settings = { allowDiscards = true; bypassWorkqueues = true; };
               content = {
                 type = "btrfs";
                 extraArgs = [ "-f" ];
+                postCreateHook = ''
+                  MNTPOINT=$(mktemp -d)
+                  mount -t btrfs -o subvolid=5 /dev/mapper/cryptroot "$MNTPOINT"
+                  trap 'umount "$MNTPOINT" || true; rmdir "$MNTPOINT" || true' EXIT
+                  if [[ ! -e "$MNTPOINT/@root-blank" ]]; then
+                    btrfs subvolume snapshot -r "$MNTPOINT/@root" "$MNTPOINT/@root-blank"
+                  fi
+                '';
                 subvolumes = {
                   "/@root" = { mountpoint = "/"; mountOptions = [ "compress=zstd" "noatime" ]; };
                   "/@nix" = { mountpoint = "/nix"; mountOptions = [ "compress=zstd" "noatime" ]; };
@@ -1623,7 +1765,7 @@ export const BTRFS_SUBVOLUMES: BtrfsSubvolumeSpec[] = [
     options: ['subvol=@persist', 'compress=zstd', 'noatime'],
     neededForBoot: true,
     lifecycle: 'Persistent State',
-    purpose: 'Source of truth for /persist/system and /persist/home/ell bind mounts and agenix SSH keys.',
+    purpose: 'Source of truth for /persist bind mounts (/var, /etc, and /persist/home/ell).',
   },
   {
     subvolume: '@log',
@@ -1695,33 +1837,39 @@ export const BOOT_STAGES: BootStageSpec[] = [
       'NixOS mounts @root (/), @nix (/nix), @persist (/persist, neededForBoot), @log (/var/log, neededForBoot), and @swap (/.swapvol). Agenix reads /persist/home/ell/.ssh/id_ed25519 to unlock passwords, then impermanence bind-mounts declared system and Home Manager paths.',
     whereItRuns: 'NixOS Stage 2 activation + Home Manager service',
     mountedState: [
-      { source: '/persist/system/*', target: '/var/lib/*, /etc/*', note: 'System state bind mounts' },
-      { source: '/persist/home/ell/*', target: '/home/ell/*', note: 'Home Manager bind mounts' },
+      { source: '/persist/*', target: '/var/lib/*, /etc/*', note: 'System state bind mounts (hideMounts = true)' },
+      { source: '/persist/home/ell/*', target: '/home/ell/*', note: 'Home Manager bind mounts via /persist' },
       { source: '/.swapvol/swapfile', target: 'swap', note: 'Active swap & hibernate target' },
     ],
   },
 ];
 
 export const PERSISTED_SYSTEM_PATHS = [
-  { path: '/var/log', kind: 'Subvolume (@log)', reason: 'Systemd journal and crash diagnostics across reboots' },
-  { path: '/var/lib/nixos', kind: 'Directory', reason: 'UID/GID state map so user IDs never shift' },
-  { path: '/var/lib/bluetooth', kind: 'Directory', reason: 'Paired Bluetooth device keys' },
-  { path: '/var/lib/systemd/coredump', kind: 'Directory', reason: 'Systemd coredumps for debugging' },
-  { path: '/var/lib/systemd/timers', kind: 'Directory', reason: 'Last-run timestamps for systemd timers' },
-  { path: '/etc/NetworkManager/system-connections', kind: 'Directory', reason: 'Saved Wi-Fi & VPN profiles' },
-  { path: '/etc/machine-id', kind: 'File', reason: 'Stable systemd machine identifier' },
+  { path: '/var/log', kind: 'Subvolume (@log)', reason: 'Systemd journal and crash diagnostics across reboots (umbreon/default.nix)' },
+  { path: '/var/lib/nixos', kind: 'core/impermanence.nix', reason: 'UID/GID state map so user IDs never shift' },
+  { path: '/var/lib/systemd/coredump · timers', kind: 'core/impermanence.nix', reason: 'Coredumps and systemd timer timestamps' },
+  { path: '/etc/machine-id', kind: 'core/impermanence.nix (File)', reason: 'Stable systemd machine identifier' },
+  { path: '/etc/NetworkManager/system-connections · /var/lib/NetworkManager', kind: 'core/networking.nix', reason: 'Saved Wi-Fi, VPN profiles, and NetworkManager state' },
+  { path: '/var/lib/bluetooth', kind: 'hardware/bluetooth.nix', reason: 'Paired Bluetooth device keys' },
+  { path: '/var/lib/upower', kind: 'hardware/power.nix', reason: 'Historical battery charge/discharge statistics' },
+  { path: '/var/lib/fwupd', kind: 'hardware/firmware.nix', reason: 'LVFS firmware update cache and history' },
+  { path: '/var/lib/alsa', kind: 'hardware/audio.nix', reason: 'ALSA mixer levels saved across shutdown' },
+  { path: '/var/lib/AccountsService', kind: 'desktop/plasma6.nix', reason: 'Desktop session & account metadata' },
 ];
 
 export const PERSISTED_HOME_PATHS = [
-  { path: 'nix-config', kind: 'Directory', reason: 'This flake repository used by nh os switch' },
-  { path: '.ssh', kind: 'Directory', reason: 'SSH keys (including id_ed25519 read by agenix)' },
-  { path: '.gnupg', kind: 'Directory', reason: 'GPG keyring and trustdb' },
-  { path: 'Documents · Downloads · Pictures', kind: 'Directories', reason: 'Personal user files' },
-  { path: '.local/share/direnv', kind: 'Directory', reason: 'Approved direnv/devenv .envrc allowlists' },
-  { path: '.local/share/keyrings · zoxide', kind: 'Directories', reason: 'Desktop keyring & directory jump history' },
-  { path: '.local/state/nix · .cache/nix', kind: 'Directories', reason: 'Nix profile state and eval cache' },
-  { path: '.config/BraveSoftware', kind: 'Directory', reason: 'Brave Origin browser profile & sessions' },
-  { path: '.local/share/fish/fish_history', kind: 'File', reason: 'Fish interactive command history' },
+  { path: 'Documents · Downloads · Pictures', kind: 'core/impermanence.nix', reason: 'Personal user directories' },
+  { path: '.ssh · .gnupg', kind: 'core/impermanence.nix', reason: 'SSH keys (read by agenix) and GPG keyring' },
+  { path: '.local/share/keyrings · zoxide', kind: 'core/impermanence.nix', reason: 'Desktop keyring & directory jump history' },
+  { path: '.local/state/nix · .cache/nix', kind: 'core/impermanence.nix', reason: 'Nix profile state and eval cache' },
+  { path: 'nix-config', kind: 'apps/nh.nix', reason: 'This flake repository referenced by nh os switch' },
+  { path: '.config/BraveSoftware', kind: 'apps/brave-origin.nix', reason: 'Brave Origin browser profile, bookmarks, and sessions' },
+  { path: '.local/share/fish', kind: 'core/shell.nix', reason: 'Fish interactive history and universal variables' },
+  { path: '.cache/nix-index', kind: 'core/command-not-found.nix', reason: 'Local nix-index search database cache' },
+  { path: '.local/share/direnv · devenv', kind: 'dev/devenv.nix', reason: 'Approved .envrc allowlists and devenv state' },
+  { path: '.config/gh', kind: 'dev/gh.nix', reason: 'GitHub CLI authentication tokens and host config' },
+  { path: '.local/state/wireplumber', kind: 'hardware/audio.nix', reason: 'Per-user PipeWire/WirePlumber default sinks & volumes' },
+  { path: '.config/KDE · kwalletd · kwinrc · plasmashellrc', kind: 'desktop/plasma6.nix', reason: 'Plasma 6 panels, shortcuts, KWin rules, and KWallet' },
 ];
 
 export function generateManualSetupCommands(opts: {
@@ -1787,17 +1935,20 @@ export function generateDiskoSnippet(opts: {
   swapSize: string;
   mapperName: string;
 }): string {
-  return `# Run directly from NixOS Live ISO (Graphical or Minimal) to partition, format, and mount /mnt:
-sudo nix --experimental-features "nix-command flakes" run github:nix-community/disko -- \\
-  --mode disko --flake github:ell0uz/nix-config#umbreon
+  return `# 1. Identify Disk 0 (477G target, NOT Windows Disk 1!) by persistent ID:
+ls -l /dev/disk/by-id/nvme-*
 
-# Inspect ESP + LUKS2 UUIDs and swapfile resume_offset for modules/_hosts/umbreon/default.nix:
+# 2. Set \`device\` in modules/disko.nix to Disk 0's /dev/disk/by-id/... path, then run:
+sudo nix --experimental-features "nix-command flakes" run github:nix-community/disko/latest -- \\
+  --mode destroy,format,mount --flake .#umbreon
+
+# 3. Inspect ESP + LUKS2 UUIDs and swapfile resume_offset for modules/_hosts/umbreon/default.nix:
 sudo blkid
 sudo btrfs inspect-internal map-swapfile -r /mnt/.swapvol/swapfile
 
 # Active layout summary for ${opts.device}:
 #   ESP    -> 1G (EF00, vfat @ /boot)
-#   luks   -> 100% -> /dev/mapper/${opts.mapperName}
+#   luks   -> 100% -> /dev/mapper/${opts.mapperName} (LUKS2 + allowDiscards + bypassWorkqueues)
 #   Btrfs  -> @root (/), @root-blank (ro), @nix (/nix), @persist (/persist), @log (/var/log), @swap (${opts.swapSize} swapfile)`;
 }
 

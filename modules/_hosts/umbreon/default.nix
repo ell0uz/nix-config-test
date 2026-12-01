@@ -9,6 +9,7 @@
   boot.initrd.luks.devices."cryptroot" = {
     device = "/dev/disk/by-uuid/REPLACE-WITH-LUKS-PARTITION-UUID";
     allowDiscards = true;
+    bypassWorkqueues = true;
   };
 
   fileSystems."/boot" = {

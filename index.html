@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ell0uz/nix-config — NixOS Flake &amp; Dendrix Workbench</title>
+    <meta
+      name="description"
+      content="Interactive NixOS Flake Explorer &amp; Dendrix Host Workbench for ell0uz/nix-config."
+    />
+    <meta property="og:title" content="ell0uz/nix-config — NixOS Flake &amp; Dendrix Workbench" />
+    <meta
+      property="og:description"
+      content="Interactive NixOS Flake Explorer &amp; Dendrix Host Workbench for ell0uz/nix-config."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('nix-workbench-theme') === 'dark') {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#eff1f5] text-[#2c2e3e] dark:bg-[#181926] dark:text-[#cad3f5] antialiased selection:bg-[#1e66f5]/20 dark:selection:bg-[#8aadf4]/30">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

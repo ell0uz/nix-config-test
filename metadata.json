@@ -1,0 +1,5 @@
+{
+  "name": "ell0uz/nix-config",
+  "description": "Interactive NixOS Flake Explorer & Dendrix Host Workbench for ell0uz/nix-config.",
+  "requestFramePermissions": []
+}
